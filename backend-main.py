@@ -14,6 +14,7 @@ import hashlib
 import requests
 import time
 import uuid
+from contextlib import suppress
 from PIL import Image, ImageEnhance
 from background_removal import remove_background_bytes
 from video_scan import router as video_scan_router
@@ -41,9 +42,11 @@ VALID_ACTIVITIES = {"beach", "dinner", "sightseeing", "nightlife", "hiking", "bu
 
 
 PHOTO_JOB_TTL_SECONDS = 15 * 60
+PHOTO_JOB_CLEANUP_INTERVAL_SECONDS = 60
 PHOTO_JOB_MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 photo_job_store = {}
 photo_job_tasks = set()
+_photo_cleanup_task = None
 
 
 def _cleanup_photo_jobs():
@@ -51,10 +54,38 @@ def _cleanup_photo_jobs():
     stale_ids = [
         job_id
         for job_id, job in photo_job_store.items()
-        if job.get("updated_at", job.get("started_at", 0)) < cutoff
+        if job.get("status") != "processing"
+        and job.get("updated_at", job.get("started_at", 0)) < cutoff
     ]
     for job_id in stale_ids:
         photo_job_store.pop(job_id, None)
+
+
+# Completed photo jobs contain base64 PNGs. Previously they expired only when
+# a photo endpoint was called, so idle servers could retain stale results.
+# Retain the existing 15-minute TTL and keep active processing jobs intact.
+async def _photo_cleanup_loop():
+    while True:
+        await asyncio.sleep(PHOTO_JOB_CLEANUP_INTERVAL_SECONDS)
+        _cleanup_photo_jobs()
+
+
+@app.on_event("startup")
+async def _start_photo_cleanup():
+    global _photo_cleanup_task
+    if _photo_cleanup_task is None or _photo_cleanup_task.done():
+        _photo_cleanup_task = asyncio.create_task(_photo_cleanup_loop())
+
+
+@app.on_event("shutdown")
+async def _stop_photo_cleanup():
+    global _photo_cleanup_task
+    task = _photo_cleanup_task
+    _photo_cleanup_task = None
+    if task is not None:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
 
 
 async def _analyze_clothing_bytes(contents: bytes, content_type: str):
